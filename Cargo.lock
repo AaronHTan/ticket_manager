@@ -2294,6 +2294,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ticket-github"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "hmac",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "ticket-core",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ticket-jira"
 version = "0.1.0"
 dependencies = [
@@ -2323,6 +2344,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
  "clap",
  "figment",
  "hex",
@@ -2337,6 +2359,7 @@ dependencies = [
  "ticket-core",
  "ticket-engine",
  "ticket-git",
+ "ticket-github",
  "ticket-jira",
  "ticket-retrieval",
  "ticket-storage",

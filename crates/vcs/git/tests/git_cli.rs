@@ -343,3 +343,93 @@ async fn patches_apply_only_when_clean_and_inside_the_workspace() {
     assert!(!f.git.apply_patch(&ws, "not a diff").await.unwrap());
     f.git.release(&ws).await.unwrap();
 }
+
+/// Hands out a fixed header for one URL prefix, like a GitHub App would.
+struct StaticCredentials {
+    url_prefix: String,
+}
+
+#[async_trait::async_trait]
+impl ticket_core::ports::GitCredentials for StaticCredentials {
+    async fn http_auth(
+        &self,
+        _repo: &RepoId,
+    ) -> ticket_core::Result<Option<ticket_core::ports::GitHttpAuth>> {
+        Ok(Some(ticket_core::ports::GitHttpAuth {
+            url_prefix: self.url_prefix.clone(),
+            header: "Authorization: Basic eC1hY2Nlc3MtdG9rZW46c2VjcmV0".into(),
+        }))
+    }
+}
+
+/// Clones from a one-shot HTTP listener and returns the request git sent.
+async fn first_request_with_credentials(url_prefix_for: impl Fn(u16) -> String) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = TempDir::new().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = socket.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+        }
+        socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&request).into_owned()
+    });
+
+    let config = GitConfig {
+        cache_dir: dir.path().join("cache"),
+        workspace_dir: dir.path().join("workspaces"),
+        command_timeout_secs: 30,
+        ..GitConfig::default()
+    };
+    let git = GitCli::new(&config)
+        .unwrap()
+        .with_credentials(std::sync::Arc::new(StaticCredentials {
+            url_prefix: url_prefix_for(port),
+        }));
+    let spec = RepoSpec {
+        id: RepoId::new("web-app").unwrap(),
+        remote: format!("http://127.0.0.1:{port}/acme/web-app.git"),
+        default_branch: BranchName::new("main").unwrap(),
+    };
+    let ticket = TicketId::new();
+    let err = git
+        .prepare(&spec, ticket, &BranchName::for_ticket(ticket))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Upstream { .. }), "{err}");
+    let request = server.await.unwrap();
+    // The token must not leak into error messages either.
+    assert!(!err.to_string().contains("eC1hY2Nlc3MtdG9rZW46c2VjcmV0"));
+    request
+}
+
+#[tokio::test]
+async fn credentials_are_sent_to_the_matching_host() {
+    let request = first_request_with_credentials(|port| format!("http://127.0.0.1:{port}/")).await;
+    assert!(
+        request.contains("\r\nAuthorization: Basic eC1hY2Nlc3MtdG9rZW46c2VjcmV0\r\n"),
+        "{request}"
+    );
+}
+
+#[tokio::test]
+async fn credentials_are_not_sent_to_other_hosts() {
+    let request = first_request_with_credentials(|_| "https://github.com/".into()).await;
+    assert!(request.starts_with("GET /acme/web-app.git/"), "{request}");
+    assert!(
+        !request.to_ascii_lowercase().contains("authorization:"),
+        "{request}"
+    );
+}

@@ -13,10 +13,12 @@ use ticket_api::{
     ListedTicket, RecordResolutionRequest, SettingsRequest, SettingsResponse, SubmitTicketRequest,
     SubmitTicketResponse, TicketId, TicketListResponse, TicketView,
 };
-use ticket_core::{Error, Resolution};
+use ticket_core::{ChangeRequestEvent, ChangeRequestRef, ChangeRequestUpdate, Error, Resolution};
+use ticket_engine::ChangeRequestOutcome;
+use ticket_github::GitHubEvent;
 use ticket_jira::{JiraEvent, SIGNATURE_HEADER, parse_webhook, verify_signature};
 use tower_http::trace::TraceLayer;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -39,6 +41,7 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// GET  /v1/settings                      bearer token
 /// PUT  /v1/settings                      bearer token, if allow_mode_switch
 /// POST /v1/webhooks/jira/{connector}     HMAC signature
+/// POST /v1/webhooks/github               HMAC signature (X-Hub-Signature-256)
 /// ```
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
@@ -51,7 +54,9 @@ pub fn router(state: AppState) -> Router {
         .route("/settings", get(get_settings).merge(put(put_settings)))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     // Webhooks authenticate with their own signatures, not the API token.
-    let webhooks = Router::new().route("/webhooks/jira/{connector}", post(jira_webhook));
+    let webhooks = Router::new()
+        .route("/webhooks/jira/{connector}", post(jira_webhook))
+        .route("/webhooks/github", post(github_webhook));
 
     Router::new()
         .route("/healthz", get(health))
@@ -276,6 +281,75 @@ async fn jira_webhook(
         JiraEvent::Ignored(reason) => debug!(%connector, %reason, "ignored jira webhook"),
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Pull request, review and check suite events for ticket branches.
+///
+/// Answers `202 Accepted` when the event changed or reported on a ticket and
+/// `200 OK` when it was ignored, so GitHub's delivery log shows which is which.
+async fn github_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let github = state
+        .github
+        .as_ref()
+        .ok_or_else(|| Error::NotFound("github connector".into()))?;
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+    };
+    if !github.verify_webhook(&body, header(ticket_github::SIGNATURE_HEADER)) {
+        return Err(ApiError::Unauthorized);
+    }
+    let event_name = header(ticket_github::EVENT_HEADER);
+    let (repo, number, url, ticket, mut event) =
+        match ticket_github::parse_webhook(event_name, &body)? {
+            GitHubEvent::PullRequest {
+                repo,
+                number,
+                url,
+                ticket,
+                event,
+            } => (repo, number, url, ticket, event),
+            GitHubEvent::Ping => return Ok(StatusCode::OK),
+            GitHubEvent::Ignored(reason) => {
+                debug!(event = event_name, %reason, "ignored github webhook");
+                return Ok(StatusCode::OK);
+            }
+        };
+    let Some(repo_id) = github.repo_id(&repo).cloned() else {
+        debug!(%repo, "github webhook for a repository that is not configured");
+        return Ok(StatusCode::OK);
+    };
+    if let ChangeRequestEvent::Merged { patch, .. } = &mut event {
+        *patch = match github.pull_diff(&repo_id, number).await {
+            Ok(diff) => diff,
+            Err(error) => {
+                warn!(%repo, number, %error, "could not fetch merged diff; learning without it");
+                None
+            }
+        };
+    }
+    let update = ChangeRequestUpdate {
+        ticket_id: ticket,
+        repo: repo_id,
+        change_request: ChangeRequestRef {
+            id: number.to_string(),
+            url: Some(url.unwrap_or_else(|| github.pull_request_url(&repo, number))),
+        },
+        event,
+    };
+    match state.pipeline.record_change_request_update(update).await? {
+        ChangeRequestOutcome::Ignored(reason) => {
+            debug!(%repo, number, %reason, "ignored github webhook");
+            Ok(StatusCode::OK)
+        }
+        ChangeRequestOutcome::Resolved | ChangeRequestOutcome::Reported => Ok(StatusCode::ACCEPTED),
+    }
 }
 
 async fn require_token(

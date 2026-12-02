@@ -135,6 +135,7 @@ fn setup() -> Setup {
             default_branch: "main".parse().unwrap(),
             clients: vec![ClientId::new("acme").unwrap()],
             components: vec!["checkout".into()],
+            github: None,
         },
     )]))
     .unwrap();

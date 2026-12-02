@@ -27,6 +27,7 @@ ticket-api.workspace = true
 ticket-core.workspace = true
 ticket-engine.workspace = true
 ticket-git.workspace = true
+ticket-github.workspace = true
 ticket-jira.workspace = true
 ticket-retrieval.workspace = true
 ticket-storage.workspace = true
@@ -37,6 +38,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 figment = { workspace = true, features = ["test"] }
 hex.workspace = true
 hmac.workspace = true

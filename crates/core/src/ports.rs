@@ -11,7 +11,8 @@
 //! | [`Tracker`]          | `ticket-jira` (more connectors later)            |
 //! | [`Notifier`]         | `ticket-engine` (log); Slack/email later         |
 //! | [`SourceControl`]    | `ticket-git` (git CLI)                           |
-//! | [`CodeHost`]         | `ticket-engine` (log); GitHub/GitLab later       |
+//! | [`GitCredentials`]   | `ticket-github` (GitHub App installation tokens) |
+//! | [`CodeHost`]         | `ticket-github` (GitHub App); `ticket-engine` (log) |
 //! | [`Fixer`]            | `ticket-engine` (no-op); LLM agent later         |
 //!
 //! Traits use `async_trait` so they can be stored as `Arc<dyn Port>` and
@@ -22,7 +23,7 @@ use async_trait::async_trait;
 
 use crate::{
     Assignee, BranchName, ChangeRequest, ChangeRequestRef, Classification, CommitId, Embedding,
-    ExternalRef, FixAttempt, FixOutcome, KnowledgeEntry, RepoSpec, Result, RoutingDecision,
+    ExternalRef, FixAttempt, FixOutcome, KnowledgeEntry, RepoId, RepoSpec, Result, RoutingDecision,
     Severity, Signature, SimilarTicket, Ticket, TicketFilter, TicketId, TicketStatus, TriageReport,
     Workspace,
 };
@@ -173,6 +174,37 @@ pub trait SourceControl: Send + Sync {
 
     /// Deletes the working tree and its local branch. Pushed work is kept on the remote.
     async fn release(&self, workspace: &Workspace) -> Result<()>;
+}
+
+/// HTTP credentials for git operations against a repository's remote.
+///
+/// Only needed for remotes the host's own git setup cannot authenticate to,
+/// such as GitHub over HTTPS with short-lived app tokens. SSH remotes and
+/// credential helpers keep working without one.
+#[async_trait]
+pub trait GitCredentials: Send + Sync {
+    /// The header to send to `repo`'s remote, or `None` to rely on the host's
+    /// git configuration.
+    async fn http_auth(&self, repo: &RepoId) -> Result<Option<GitHttpAuth>>;
+}
+
+/// An HTTP header git sends, scoped to a URL prefix so it never reaches
+/// another host.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GitHttpAuth {
+    /// URL prefix the header applies to, such as `https://github.com/`.
+    pub url_prefix: String,
+    /// Full header line, such as `Authorization: Basic ...`.
+    pub header: String,
+}
+
+impl std::fmt::Debug for GitHttpAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitHttpAuth")
+            .field("url_prefix", &self.url_prefix)
+            .field("header", &"<redacted>")
+            .finish()
+    }
 }
 
 /// A code-review host (GitHub, GitLab, Bitbucket, ...).

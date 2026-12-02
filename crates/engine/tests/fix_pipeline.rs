@@ -10,12 +10,13 @@ use async_trait::async_trait;
 use tempfile::TempDir;
 use ticket_core::ports::Tracker;
 use ticket_core::{
-    Assignee, Category, ClientId, ExternalRef, FixResult, HistoricalTicket, NewTicket, RepoId,
-    Resolution, Result, Severity, Signature, TicketKind, TicketStatus,
+    Assignee, Category, ChangeRequestEvent, ChangeRequestRef, ChangeRequestUpdate, ClientId,
+    ExternalRef, FixResult, HistoricalTicket, NewTicket, RepoId, Resolution, Result, Severity,
+    Signature, TicketKind, TicketStatus,
 };
 use ticket_engine::{
-    Dispatcher, EscalationDirectory, FixCoordinator, FixPolicy, LogCodeHost, LogNotifier,
-    PatchFixer, PipelineDeps, RepositoryConfig, RepositoryDirectory, RoutingPolicy,
+    ChangeRequestOutcome, Dispatcher, EscalationDirectory, FixCoordinator, FixPolicy, LogCodeHost,
+    LogNotifier, PatchFixer, PipelineDeps, RepositoryConfig, RepositoryDirectory, RoutingPolicy,
     RuleBasedClassifier, TicketRouter, TriagePipeline,
 };
 use ticket_git::{GitCli, GitConfig};
@@ -88,7 +89,11 @@ impl Tracker for RecordingTracker {
     async fn set_severity(&self, _: &ExternalRef, _: Severity) -> Result<()> {
         Ok(())
     }
-    async fn mark_resolved(&self, _: &ExternalRef, _: &str) -> Result<()> {
+    async fn mark_resolved(&self, external: &ExternalRef, _: &str) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("{}: RESOLVED", external.key));
         Ok(())
     }
 }
@@ -125,6 +130,7 @@ async fn harness(cart: &str) -> Harness {
                 default_branch: "main".parse().unwrap(),
                 clients: vec![],
                 components: vec!["checkout".into()],
+                github: None,
             },
         )]))
         .unwrap(),
@@ -322,4 +328,190 @@ async fn fix_step_can_be_run_on_demand_and_explains_refusals() {
     let attempt = h.pipeline.fix_ticket(bug.id).await.unwrap();
     assert_eq!(attempt.result.kind(), "proposed");
     assert_eq!(h.pipeline.latest_fix(bug.id).await.unwrap(), Some(attempt));
+}
+
+/// Proposes a fix for a fresh ticket and returns it with the change request
+/// update a code host would send for it.
+async fn proposed(h: &Harness, key: &str) -> (ticket_core::TicketId, ChangeRequestUpdate) {
+    let ticket = h
+        .pipeline
+        .ingest(checkout_crash(TicketKind::Bug, key))
+        .await
+        .unwrap()
+        .ticket;
+    h.pipeline.process(ticket.id).await.unwrap();
+    let attempt = h.pipeline.latest_fix(ticket.id).await.unwrap().unwrap();
+    let FixResult::Proposed {
+        repo,
+        change_request,
+        ..
+    } = attempt.result
+    else {
+        panic!("expected a proposed fix, got {:?}", attempt.result);
+    };
+    let update = ChangeRequestUpdate {
+        ticket_id: ticket.id,
+        repo,
+        change_request: ChangeRequestRef {
+            id: change_request.id,
+            url: Some("https://github.com/acme/shop/pull/17".into()),
+        },
+        event: ChangeRequestEvent::Closed { by: None },
+    };
+    (ticket.id, update)
+}
+
+const MERGED_DIFF: &str = "diff --git a/cart.py b/cart.py\n--- a/cart.py\n+++ b/cart.py\n@@ -1,2 +1,2 @@\n def total(items):\n-    return sum(items)\n+    return sum(items or [])\n";
+
+#[tokio::test]
+async fn merged_change_request_resolves_the_ticket_and_learns_the_patch() {
+    let h = harness(BUGGY).await;
+    let (id, mut update) = proposed(&h, "SHOP-30").await;
+    let before = h.pipeline.knowledge_size().await.unwrap();
+
+    update.event = ChangeRequestEvent::Merged {
+        by: Some("octo-reviewer".into()),
+        patch: Some(MERGED_DIFF.into()),
+    };
+    let outcome = h
+        .pipeline
+        .record_change_request_update(update.clone())
+        .await
+        .unwrap();
+    assert_eq!(outcome, ChangeRequestOutcome::Resolved);
+
+    let (ticket, _) = h.pipeline.ticket_with_triage(id).await.unwrap().unwrap();
+    assert_eq!(ticket.status, TicketStatus::Resolved);
+    assert_eq!(h.pipeline.knowledge_size().await.unwrap(), before + 1);
+    {
+        let comments = h.tracker.0.lock().unwrap();
+        assert!(
+            comments.iter().any(|c| c
+                == "SHOP-30: [triage] The proposed code fix was merged by octo-reviewer: https://github.com/acme/shop/pull/17"),
+            "{comments:#?}"
+        );
+        assert_eq!(comments.last().unwrap(), "SHOP-30: RESOLVED");
+    }
+
+    // A redelivered webhook changes nothing.
+    let again = h
+        .pipeline
+        .record_change_request_update(update)
+        .await
+        .unwrap();
+    assert!(
+        matches!(again, ChangeRequestOutcome::Ignored(_)),
+        "{again:?}"
+    );
+    assert_eq!(h.pipeline.knowledge_size().await.unwrap(), before + 1);
+}
+
+#[tokio::test]
+async fn reviews_closures_and_failed_checks_are_reported_without_resolving() {
+    let h = harness(BUGGY).await;
+    let (id, update) = proposed(&h, "SHOP-31").await;
+    for event in [
+        ChangeRequestEvent::Reviewed {
+            by: "octo-reviewer".into(),
+            approved: false,
+            comment: Some("Add a test for the empty cart.".into()),
+        },
+        ChangeRequestEvent::ChecksFailed {
+            conclusion: "failure".into(),
+        },
+        ChangeRequestEvent::Closed {
+            by: Some("octo-reviewer".into()),
+        },
+    ] {
+        let outcome = h
+            .pipeline
+            .record_change_request_update(ChangeRequestUpdate {
+                event,
+                ..update.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, ChangeRequestOutcome::Reported);
+    }
+    let (ticket, _) = h.pipeline.ticket_with_triage(id).await.unwrap().unwrap();
+    assert_eq!(ticket.status, TicketStatus::Forwarded);
+
+    let comments = h.tracker.0.lock().unwrap();
+    let ours: Vec<_> = comments
+        .iter()
+        .filter(|c| {
+            c.starts_with("SHOP-31: [triage] ")
+                && !c.contains("Proposed a code fix")
+                && !c.contains("Forwarded")
+        })
+        .collect();
+    assert_eq!(ours.len(), 3, "{comments:#?}");
+    assert!(
+        ours[0].contains("octo-reviewer requested changes")
+            && ours[0].ends_with("Add a test for the empty cart.")
+    );
+    assert!(ours[1].contains("did not pass (failure)"));
+    assert!(ours[2].contains("closed without merging by octo-reviewer"));
+    assert!(!comments.iter().any(|c| c == "SHOP-31: RESOLVED"));
+}
+
+#[tokio::test]
+async fn updates_for_other_change_requests_are_ignored() {
+    let h = harness(BUGGY).await;
+    let (id, update) = proposed(&h, "SHOP-32").await;
+    let merged = ChangeRequestEvent::Merged {
+        by: None,
+        patch: Some(MERGED_DIFF.into()),
+    };
+    for stranger in [
+        ChangeRequestUpdate {
+            change_request: ChangeRequestRef {
+                id: "999".into(),
+                url: None,
+            },
+            event: merged.clone(),
+            ..update.clone()
+        },
+        ChangeRequestUpdate {
+            repo: RepoId::new("other").unwrap(),
+            event: merged.clone(),
+            ..update.clone()
+        },
+        ChangeRequestUpdate {
+            ticket_id: ticket_core::TicketId::new(),
+            event: merged.clone(),
+            ..update.clone()
+        },
+    ] {
+        let outcome = h
+            .pipeline
+            .record_change_request_update(stranger)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, ChangeRequestOutcome::Ignored(_)),
+            "{outcome:?}"
+        );
+    }
+    let (ticket, _) = h.pipeline.ticket_with_triage(id).await.unwrap().unwrap();
+    assert_eq!(ticket.status, TicketStatus::Forwarded);
+}
+
+#[tokio::test]
+async fn a_merged_diff_that_is_not_a_patch_still_resolves() {
+    let h = harness(BUGGY).await;
+    let (id, mut update) = proposed(&h, "SHOP-33").await;
+    update.event = ChangeRequestEvent::Merged {
+        by: None,
+        patch: Some("not a diff".into()),
+    };
+    assert_eq!(
+        h.pipeline
+            .record_change_request_update(update)
+            .await
+            .unwrap(),
+        ChangeRequestOutcome::Resolved
+    );
+    let (ticket, _) = h.pipeline.ticket_with_triage(id).await.unwrap().unwrap();
+    assert_eq!(ticket.status, TicketStatus::Resolved);
 }

@@ -1,0 +1,23 @@
+{
+  "action": "submitted",
+  "review": {
+    "id": 80,
+    "user": { "login": "octo-reviewer", "id": 583231 },
+    "body": "Please add a test for the zero-discount case.",
+    "state": "changes_requested",
+    "html_url": "https://github.com/acme/web-app/pull/17#pullrequestreview-80",
+    "submitted_at": "2026-12-01T09:00:00Z"
+  },
+  "pull_request": {
+    "number": 17,
+    "html_url": "https://github.com/acme/web-app/pull/17",
+    "merged": false,
+    "head": {
+      "ref": "ticket/0193a4b2-7c1e-7d3f-9a50-2b6f1c0d8e11",
+      "repo": { "id": 1296269, "full_name": "acme/web-app" }
+    },
+    "base": { "ref": "main", "repo": { "id": 1296269, "full_name": "acme/web-app" } }
+  },
+  "repository": { "id": 1296269, "name": "web-app", "full_name": "acme/web-app" },
+  "sender": { "login": "octo-reviewer", "id": 583231 }
+}

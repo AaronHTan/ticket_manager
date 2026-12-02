@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ticket_core::ports::{Notifier, Tracker};
-use ticket_core::{Assignee, FixResult, Result, RoutingDecision, Ticket, TriageReport};
+use ticket_core::{
+    Assignee, ChangeRequestEvent, ChangeRequestUpdate, FixResult, Result, RoutingDecision, Ticket,
+    TriageReport,
+};
 use tracing::{info, warn};
 
 /// Executes a [`TriageReport`]'s decision.
@@ -97,6 +100,71 @@ impl Dispatcher {
                 &format!("[triage] Proposed a code fix for review: {location}\n\n{summary}"),
             )
             .await
+    }
+}
+
+impl Dispatcher {
+    /// Tells the external tracker, if any, what happened to a proposed
+    /// change. A merge also resolves the external ticket with `resolution`.
+    pub async fn report_change_request(
+        &self,
+        ticket: &Ticket,
+        update: &ChangeRequestUpdate,
+        resolution: Option<&str>,
+    ) -> Result<()> {
+        let Some(external) = &ticket.external_ref else {
+            return Ok(());
+        };
+        let Some(tracker) = self.trackers.get(&external.system) else {
+            return Ok(());
+        };
+        let location = update.change_request.url.clone().unwrap_or_else(|| {
+            format!(
+                "change request {} in `{}`",
+                update.change_request.id, update.repo
+            )
+        });
+        let by =
+            |who: &Option<String>| who.as_ref().map(|w| format!(" by {w}")).unwrap_or_default();
+        let body = match &update.event {
+            ChangeRequestEvent::Merged { by: who, .. } => {
+                format!(
+                    "[triage] The proposed code fix was merged{}: {location}",
+                    by(who)
+                )
+            }
+            ChangeRequestEvent::Closed { by: who } => format!(
+                "[triage] The proposed code fix was closed without merging{}: {location}\n\nThe ticket stays with its assignee.",
+                by(who)
+            ),
+            ChangeRequestEvent::Reviewed {
+                by: who,
+                approved: true,
+                ..
+            } => format!("[triage] {who} approved the proposed code fix: {location}"),
+            ChangeRequestEvent::Reviewed {
+                by: who,
+                approved: false,
+                comment,
+            } => {
+                let mut body = format!(
+                    "[triage] {who} requested changes to the proposed code fix: {location}"
+                );
+                if let Some(comment) = comment {
+                    body.push_str("\n\n");
+                    body.push_str(comment);
+                }
+                body
+            }
+            ChangeRequestEvent::ChecksFailed { conclusion } => format!(
+                "[triage] Checks on the proposed code fix did not pass ({conclusion}): {location}"
+            ),
+        };
+        tracker.comment(external, &body).await?;
+        if let (ChangeRequestEvent::Merged { .. }, Some(resolution)) = (&update.event, resolution) {
+            tracker.mark_resolved(external, resolution).await?;
+        }
+        Ok(())
     }
 }
 

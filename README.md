@@ -120,8 +120,12 @@ Repositories the service may change are listed under `[repositories.<id>]`.
 With `[fixes] enabled = true`, triage hands eligible tickets (bugs and
 incidents that were forwarded or escalated) to `FixCoordinator`. It creates a
 throwaway git worktree on branch `ticket/<id>`, re-applies the patch from the
-most similar resolved ticket, then commits and pushes the branch. The code
-host only logs for now, so review happens on the branch. See
+most similar resolved ticket, then commits and pushes the branch. With a GitHub App configured (`[connectors.github]`, plus
+`github = "owner/name"` on the repository), the fix is opened as a **draft pull
+request**. GitHub webhooks (`POST /v1/webhooks/github`) then feed the outcome
+back: a merge resolves the ticket and stores the merged diff as a reusable
+patch, while reviews, closed PRs and failed checks are posted to the Jira issue.
+Without the app, the code host only logs and review happens on the branch. See
 [docs/DEMO.md](docs/DEMO.md) to watch this end to end, and *Code changes* in
 the architecture doc for details.
 
@@ -143,6 +147,7 @@ crates/storage           SQLite + in-memory adapters, shared contract tests
 crates/api               HTTP request/response types (shared by server and SDK)
 crates/client            async Rust SDK for the HTTP API
 crates/connectors/jira   Jira Cloud webhook parser + Tracker implementation
+crates/connectors/github GitHub App: draft PRs (CodeHost), git credentials, PR/review/check webhooks
 crates/vcs/git           SourceControl adapter over the git CLI (bare clone + worktrees)
 apps/server              axum service (composition root) + `ticket-seed`
 apps/cli                 `ticket` command-line client

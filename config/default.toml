@@ -64,8 +64,23 @@ contact = "billing-ops@example.com"
 # resolution_field = "customfield_10071"
 # repository_field = "customfield_10080"   # text or select field naming a [repositories.<id>]
 
+# A GitHub App that opens pull requests for fixes and receives their webhooks.
+# Permissions: Contents (read & write), Pull requests (read & write), Checks
+# (read). Events: Pull request, Pull request review, Check suite. Webhook URL:
+# https://<this service>/v1/webhooks/github
+#
+# [connectors.github]
+# app_id = 123456
+# private_key_path = "secrets/github-app.pem"  # or private_key, prefer the env var:
+#                                              # TICKET_HANDLER_CONNECTORS__GITHUB__PRIVATE_KEY
+# webhook_secret = ""                          # required; prefer the env var
+# draft = true                                 # open PRs as drafts
+# api_url = "https://api.github.com"           # GitHub Enterprise: https://<host>/api/v3
+# web_url = "https://github.com"
+
 # How the service runs git when proposing code changes. Credentials come from
-# the host's own git setup (SSH agent, credential helpers).
+# the host's own git setup (SSH agent, credential helpers), or from the GitHub
+# App for repositories with `github` set and an https remote.
 [git]
 binary = "git"
 cache_dir = "data/repos"            # one bare clone per repository
@@ -79,7 +94,8 @@ author_email = "ticket-handler@localhost"
 # Tickets can name a repository id but never a remote.
 #
 # [repositories.web-app]
-# remote = "git@github.com:acme/web-app.git"
+# remote = "https://github.com/acme/web-app.git"   # https: the GitHub App's token is used
+# github = "acme/web-app"     # open pull requests here (needs [connectors.github])
 # default_branch = "main"
 # clients = ["acme"]          # empty = any client
 # components = ["frontend", "checkout"]
@@ -87,7 +103,8 @@ author_email = "ticket-handler@localhost"
 # Automatic code fixes after triage. Off by default. When enabled, eligible
 # tickets that resolve to a [repositories.*] entry get a throwaway worktree,
 # the patch from the most similar resolved ticket (Resolution.patch) is
-# re-applied, and the result is committed and pushed to branch ticket/<id>.
+# re-applied, and the result is committed and pushed to branch ticket/<id>
+# (and opened as a pull request when the repository has `github` set).
 [fixes]
 enabled = false
 kinds = ["bug", "incident"]

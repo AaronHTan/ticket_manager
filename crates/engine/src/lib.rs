@@ -31,6 +31,6 @@ pub use fix::{
     FixCoordinator, FixPolicy, LogCodeHost, NoopFixer, PatchFixer, RepositoryConfig,
     RepositoryDirectory,
 };
-pub use pipeline::{Ingested, PipelineDeps, TriagePipeline};
+pub use pipeline::{ChangeRequestOutcome, Ingested, PipelineDeps, TriagePipeline};
 pub use routing::{EscalationDirectory, RoutingPolicy, TicketRouter};
 pub use worker::{TriageQueue, WorkerPool};

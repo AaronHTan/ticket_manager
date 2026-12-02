@@ -1,15 +1,17 @@
 //! Composition root: the only place that knows about concrete adapters.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context;
-use ticket_core::ports::{Fixer, KnowledgeBase, TicketRepository};
+use ticket_core::ports::{CodeHost, Fixer, KnowledgeBase, TicketRepository};
 use ticket_engine::{
     Dispatcher, FixCoordinator, LogCodeHost, LogNotifier, NoopFixer, PatchFixer, PipelineDeps,
     RepositoryDirectory, RuleBasedClassifier, TicketRouter, TriagePipeline, WorkerPool,
 };
 use ticket_git::GitCli;
+use ticket_github::{GitHubClient, GitHubRepo};
 use ticket_jira::JiraClient;
 use ticket_retrieval::HashingEmbedder;
 use ticket_storage::{InMemoryStore, SqliteStore};
@@ -31,7 +33,7 @@ pub struct App {
 
 /// Builds every adapter from configuration, wires the pipeline and starts workers.
 pub async fn build(config: &AppConfig) -> anyhow::Result<App> {
-    let pipeline = build_pipeline(config).await?;
+    let (pipeline, github) = build_services(config).await?;
 
     let (queue, workers) = WorkerPool::spawn(
         Arc::clone(&pipeline),
@@ -43,6 +45,7 @@ pub async fn build(config: &AppConfig) -> anyhow::Result<App> {
         pipeline: Arc::clone(&pipeline),
         queue,
         jira: Arc::new(config.connectors.jira.clone()),
+        github,
         api_token: config.server.api_token.as_deref().map(Arc::from),
         auto_triage: Arc::new(std::sync::atomic::AtomicBool::new(
             config.server.auto_triage,
@@ -71,6 +74,14 @@ pub async fn build(config: &AppConfig) -> anyhow::Result<App> {
 /// without starting workers, recovery or HTTP. Used by [`build`] and by
 /// offline tools such as `ticket-seed`.
 pub async fn build_pipeline(config: &AppConfig) -> anyhow::Result<Arc<TriagePipeline>> {
+    Ok(build_services(config).await?.0)
+}
+
+/// Like [`build_pipeline`], also returning the GitHub App client when one is
+/// configured, so webhooks share its token cache.
+async fn build_services(
+    config: &AppConfig,
+) -> anyhow::Result<(Arc<TriagePipeline>, Option<Arc<GitHubClient>>)> {
     let (tickets, knowledge) = open_storage(&config.database.url).await?;
 
     let embedder = Arc::new(HashingEmbedder::new(config.retrieval.embedding_dim)?);
@@ -92,7 +103,8 @@ pub async fn build_pipeline(config: &AppConfig) -> anyhow::Result<Arc<TriagePipe
     }
     info!(trackers = ?dispatcher.tracker_names().collect::<Vec<_>>(), "trackers registered");
 
-    let fixes = build_fix_coordinator(config, &knowledge, &embedder).await?;
+    let github = build_github(config)?;
+    let fixes = build_fix_coordinator(config, &knowledge, &embedder, github.clone()).await?;
 
     let deps = PipelineDeps {
         tickets,
@@ -100,11 +112,48 @@ pub async fn build_pipeline(config: &AppConfig) -> anyhow::Result<Arc<TriagePipe
         embedder,
         classifier,
     };
-    Ok(Arc::new(
+    let pipeline = Arc::new(
         TriagePipeline::new(deps, router, dispatcher)
             .with_top_k(config.retrieval.top_k)
             .with_fixes(Arc::new(fixes), config.fixes.clone()),
-    ))
+    );
+    Ok((pipeline, github))
+}
+
+/// Builds the GitHub App client from `[connectors.github]` and the
+/// `github = "owner/name"` keys under `[repositories.*]`. Fails on a bad key
+/// or mapping, so mistakes surface at start-up.
+fn build_github(config: &AppConfig) -> anyhow::Result<Option<Arc<GitHubClient>>> {
+    let mut mapped = BTreeMap::new();
+    for (id, repo) in &config.repositories {
+        if let Some(github) = &repo.github {
+            let parsed =
+                GitHubRepo::parse(github).with_context(|| format!("repositories.{id}.github"))?;
+            mapped.insert(id.clone(), parsed);
+        }
+    }
+    let Some(app) = &config.connectors.github else {
+        if !mapped.is_empty() {
+            warn!(
+                "repositories have `github` set but [connectors.github] is not configured; \
+                 fixes are pushed without opening pull requests"
+            );
+        }
+        return Ok(None);
+    };
+    if mapped.is_empty() {
+        warn!("[connectors.github] is configured but no repository sets `github = \"owner/name\"`");
+    }
+    let repos: Vec<String> = mapped.values().map(ToString::to_string).collect();
+    let fallback: Arc<dyn CodeHost> = Arc::new(LogCodeHost);
+    let client = GitHubClient::new(app, mapped, fallback).context("invalid [connectors.github]")?;
+    info!(
+        app_id = app.app_id,
+        ?repos,
+        draft = app.draft,
+        "GitHub App ready"
+    );
+    Ok(Some(Arc::new(client)))
 }
 
 /// Wires the code-change path. Git is only checked when repositories are
@@ -113,6 +162,7 @@ async fn build_fix_coordinator(
     config: &AppConfig,
     knowledge: &Arc<dyn KnowledgeBase>,
     embedder: &Arc<HashingEmbedder>,
+    github: Option<Arc<GitHubClient>>,
 ) -> anyhow::Result<FixCoordinator> {
     config
         .fixes
@@ -120,7 +170,11 @@ async fn build_fix_coordinator(
         .context("invalid [fixes] configuration")?;
     let directory = RepositoryDirectory::new(config.repositories.clone())
         .context("invalid repository configuration")?;
-    let git = Arc::new(GitCli::new(&config.git).context("invalid git configuration")?);
+    let mut git = GitCli::new(&config.git).context("invalid git configuration")?;
+    if let Some(github) = &github {
+        git = git.with_credentials(github.clone());
+    }
+    let git = Arc::new(git);
     if directory.is_empty() {
         if config.fixes.enabled {
             warn!("[fixes] is enabled but no [repositories] are configured; nothing can be fixed");
@@ -149,10 +203,14 @@ async fn build_fix_coordinator(
     } else {
         Arc::new(NoopFixer)
     };
+    let host: Arc<dyn CodeHost> = match github {
+        Some(github) => github,
+        None => Arc::new(LogCodeHost),
+    };
     Ok(FixCoordinator::new(
         directory,
         git,
-        Arc::new(LogCodeHost),
+        host,
         fixer,
         config.git.author(),
     ))

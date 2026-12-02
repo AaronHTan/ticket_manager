@@ -206,6 +206,13 @@ impl BranchName {
         Self(format!("ticket/{id}"))
     }
 
+    /// The ticket a branch made by [`for_ticket`](Self::for_ticket) belongs
+    /// to, or `None` for any other branch.
+    #[must_use]
+    pub fn ticket_id(&self) -> Option<TicketId> {
+        self.0.strip_prefix("ticket/")?.parse().ok()
+    }
+
     /// Returns the name as a string slice.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -329,6 +336,66 @@ pub struct ChangeRequestRef {
     pub id: String,
     /// Web URL, when the host has one.
     pub url: Option<String>,
+}
+
+/// Something that happened to a change request the service opened, as
+/// reported by the code host (for example a GitHub webhook).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeRequestUpdate {
+    /// Ticket the change request was opened for.
+    pub ticket_id: TicketId,
+    /// Repository the change request is in.
+    pub repo: RepoId,
+    /// The change request.
+    pub change_request: ChangeRequestRef,
+    /// What happened.
+    pub event: ChangeRequestEvent,
+}
+
+/// What happened to a change request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ChangeRequestEvent {
+    /// The change was merged into its base branch.
+    Merged {
+        /// Who merged it.
+        by: Option<String>,
+        /// The merged change as a unified diff, if the host provided one
+        /// small enough to keep.
+        patch: Option<String>,
+    },
+    /// The change request was closed without being merged.
+    Closed {
+        /// Who closed it.
+        by: Option<String>,
+    },
+    /// A reviewer approved the change or asked for changes.
+    Reviewed {
+        /// The reviewer.
+        by: String,
+        /// `true` for an approval, `false` for a request for changes.
+        approved: bool,
+        /// The review comment, if any.
+        comment: Option<String>,
+    },
+    /// Automated checks on the change failed.
+    ChecksFailed {
+        /// The host's conclusion, such as `failure` or `timed_out`.
+        conclusion: String,
+    },
+}
+
+impl ChangeRequestEvent {
+    /// Stable short name: `merged`, `closed`, `reviewed` or `checks_failed`.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Merged { .. } => "merged",
+            Self::Closed { .. } => "closed",
+            Self::Reviewed { .. } => "reviewed",
+            Self::ChecksFailed { .. } => "checks_failed",
+        }
+    }
 }
 
 /// What a [`Fixer`](crate::ports::Fixer) did in a workspace.
@@ -500,6 +567,17 @@ mod tests {
         let id = TicketId::new();
         let branch = BranchName::for_ticket(id);
         assert_eq!(BranchName::new(branch.as_str()).unwrap(), branch);
+        assert_eq!(branch.ticket_id(), Some(id));
+    }
+
+    #[test]
+    fn only_ticket_branches_map_back_to_tickets() {
+        for other in ["main", "ticket/not-a-uuid", "feature/x", "ticketx/abc"] {
+            assert_eq!(BranchName::new(other).unwrap().ticket_id(), None, "{other}");
+        }
+        let id = TicketId::new();
+        let nested = BranchName::new(format!("release/ticket/{id}")).unwrap();
+        assert_eq!(nested.ticket_id(), None);
     }
 
     #[test]

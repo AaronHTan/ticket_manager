@@ -5,9 +5,9 @@ use std::sync::Arc;
 use chrono::Utc;
 use ticket_core::ports::{Classifier, Embedder, KnowledgeBase, TicketRepository};
 use ticket_core::{
-    Category, Error, ExternalRef, FixAttempt, FixResult, HistoricalTicket, KnowledgeEntry,
-    MatchSummary, NewTicket, Resolution, Result, Severity, Ticket, TicketFilter, TicketId,
-    TicketStatus, TriageReport,
+    Category, ChangeRequestEvent, ChangeRequestUpdate, Error, ExternalRef, FixAttempt, FixResult,
+    HistoricalTicket, KnowledgeEntry, MatchSummary, NewTicket, Resolution, Result, Severity,
+    Ticket, TicketFilter, TicketId, TicketStatus, TriageReport,
 };
 use tracing::{info, instrument, warn};
 
@@ -15,6 +15,17 @@ use crate::dispatch::Dispatcher;
 use crate::draft::ResolutionDrafter;
 use crate::fix::{FixCoordinator, FixPolicy};
 use crate::routing::TicketRouter;
+
+/// What [`TriagePipeline::record_change_request_update`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeRequestOutcome {
+    /// The change was merged: the ticket is resolved and its fix learned.
+    Resolved,
+    /// The event was passed on to the ticket's tracker.
+    Reported,
+    /// Nothing was done, for the stated reason.
+    Ignored(String),
+}
 
 /// The adapters the pipeline depends on, injected at start-up.
 #[derive(Clone)]
@@ -385,6 +396,106 @@ impl TriagePipeline {
                 }
             },
         }
+    }
+
+    /// Handles news about a change request the fix path opened, such as a
+    /// GitHub pull request being merged.
+    ///
+    /// Only the change request recorded in the ticket's latest fix attempt is
+    /// acted on, so pull requests opened by people, or superseded ones, never
+    /// change a ticket. A merge resolves the ticket and teaches the knowledge
+    /// base the merged diff as a reusable patch (never automatable: a human
+    /// opts in through [`Self::record_resolution`]). Other events are posted
+    /// to the external tracker. Repeated deliveries of a merge are ignored.
+    pub async fn record_change_request_update(
+        &self,
+        update: ChangeRequestUpdate,
+    ) -> Result<ChangeRequestOutcome> {
+        let Some(ticket) = self.deps.tickets.get(update.ticket_id).await? else {
+            return Ok(ChangeRequestOutcome::Ignored(format!(
+                "unknown ticket {}",
+                update.ticket_id
+            )));
+        };
+        let proposed = self
+            .deps
+            .tickets
+            .latest_fix_attempt(ticket.id)
+            .await?
+            .and_then(|attempt| match attempt.result {
+                FixResult::Proposed {
+                    repo,
+                    change_request,
+                    summary,
+                    ..
+                } if repo == update.repo && change_request.id == update.change_request.id => {
+                    Some(summary)
+                }
+                _ => None,
+            });
+        let Some(fix_summary) = proposed else {
+            return Ok(ChangeRequestOutcome::Ignored(format!(
+                "change request {} in `{}` is not the latest fix proposed for ticket {}",
+                update.change_request.id, update.repo, ticket.id
+            )));
+        };
+        info!(
+            ticket = %ticket.id,
+            change_request = %update.change_request.id,
+            event = update.event.kind(),
+            "change request update"
+        );
+
+        let outcome = match &update.event {
+            ChangeRequestEvent::Merged { by, patch } => {
+                if matches!(
+                    ticket.status,
+                    TicketStatus::Resolved | TicketStatus::AutoResolved
+                ) {
+                    return Ok(ChangeRequestOutcome::Ignored(format!(
+                        "ticket {} is already resolved",
+                        ticket.id
+                    )));
+                }
+                let location = update
+                    .change_request
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| format!("change request {}", update.change_request.id));
+                let mut resolution = Resolution {
+                    summary: format!("Code fix merged: {location}\n\n{}", fix_summary.trim()),
+                    automatable: false,
+                    resolved_by: by.clone(),
+                    patch: patch.clone(),
+                };
+                if resolution.patch.is_some() && resolution.validate().is_err() {
+                    warn!(ticket = %ticket.id, "merged diff is not a usable patch; learning the fix without it");
+                    resolution.patch = None;
+                }
+                let summary = resolution.summary.clone();
+                self.record_resolution(ticket.id, resolution, None, None)
+                    .await?;
+                if let Err(error) = self
+                    .dispatcher
+                    .report_change_request(&ticket, &update, Some(&summary))
+                    .await
+                {
+                    warn!(%error, "could not report merge to tracker");
+                }
+                ChangeRequestOutcome::Resolved
+            }
+            _ => {
+                if let Err(error) = self
+                    .dispatcher
+                    .report_change_request(&ticket, &update, None)
+                    .await
+                {
+                    warn!(%error, "could not report change request update to tracker");
+                }
+                ChangeRequestOutcome::Reported
+            }
+        };
+        Ok(outcome)
     }
 
     /// Seeds the knowledge base with previously resolved tickets.

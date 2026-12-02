@@ -1,0 +1,29 @@
+{
+  "action": "completed",
+  "check_suite": {
+    "id": 118578147,
+    "head_branch": "ticket/0193a4b2-7c1e-7d3f-9a50-2b6f1c0d8e11",
+    "head_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+    "status": "completed",
+    "conclusion": "failure",
+    "pull_requests": [
+      {
+        "url": "https://api.github.com/repos/acme/web-app/pulls/17",
+        "id": 2024111701,
+        "number": 17,
+        "head": {
+          "ref": "ticket/0193a4b2-7c1e-7d3f-9a50-2b6f1c0d8e11",
+          "sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+          "repo": { "id": 1296269, "url": "https://api.github.com/repos/acme/web-app", "name": "web-app" }
+        },
+        "base": {
+          "ref": "main",
+          "sha": "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c",
+          "repo": { "id": 1296269, "url": "https://api.github.com/repos/acme/web-app", "name": "web-app" }
+        }
+      }
+    ]
+  },
+  "repository": { "id": 1296269, "name": "web-app", "full_name": "acme/web-app" },
+  "sender": { "login": "github-actions[bot]", "id": 41898282 }
+}

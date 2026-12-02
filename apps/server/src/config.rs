@@ -10,6 +10,7 @@ use serde::Deserialize;
 use ticket_core::RepoId;
 use ticket_engine::{EscalationDirectory, FixPolicy, KeywordRule, RepositoryConfig, RoutingPolicy};
 use ticket_git::GitConfig;
+use ticket_github::GitHubConfig;
 use ticket_jira::JiraConfig;
 
 /// Environment variable prefix. `__` separates nesting levels, for example
@@ -171,6 +172,8 @@ pub struct ClassifierConfig {
 pub struct ConnectorsConfig {
     /// Jira Cloud sites.
     pub jira: BTreeMap<String, JiraConfig>,
+    /// The GitHub App that opens pull requests and receives their webhooks.
+    pub github: Option<GitHubConfig>,
 }
 
 #[cfg(test)]

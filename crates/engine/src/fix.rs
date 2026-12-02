@@ -41,6 +41,11 @@ pub struct RepositoryConfig {
     /// Ticket components that point to this repository (case-insensitive).
     #[serde(default)]
     pub components: Vec<String>,
+    /// The repository on GitHub, as `owner/name`. When set and a GitHub App
+    /// is configured, fixes open pull requests there and git authenticates
+    /// with the app's installation token.
+    #[serde(default)]
+    pub github: Option<String>,
 }
 
 fn default_branch() -> BranchName {
@@ -504,6 +509,7 @@ mod tests {
             default_branch: default_branch(),
             clients: clients.iter().map(|c| ClientId::new(*c).unwrap()).collect(),
             components: components.iter().map(|c| (*c).to_owned()).collect(),
+            github: None,
         }
     }
 

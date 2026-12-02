@@ -1,0 +1,16 @@
+{
+  "action": "closed",
+  "number": 18,
+  "pull_request": {
+    "number": 18,
+    "html_url": "https://github.com/acme/web-app/pull/18",
+    "merged": false,
+    "head": {
+      "ref": "ticket/0193a4b2-7c1e-7d3f-9a50-2b6f1c0d8e11",
+      "repo": { "id": 7777777, "full_name": "mallory/web-app" }
+    },
+    "base": { "ref": "main", "repo": { "id": 1296269, "full_name": "acme/web-app" } }
+  },
+  "repository": { "id": 1296269, "name": "web-app", "full_name": "acme/web-app" },
+  "sender": { "login": "mallory", "id": 6666 }
+}

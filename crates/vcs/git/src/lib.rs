@@ -26,7 +26,11 @@
 //!   `core.fsmonitor=false`), and commits and pushes use `--no-verify`;
 //! * external diff and textconv drivers are disabled for diffs;
 //! * git never prompts (`GIT_TERMINAL_PROMPT=0`, stdin closed), and every
-//!   command runs under a timeout and is killed when it expires.
+//!   command runs under a timeout and is killed when it expires;
+//! * credentials from a [`GitCredentials`] provider reach git through
+//!   `GIT_CONFIG_*` environment variables, never the command line, and are
+//!   scoped to the provider's URL prefix (`http.<url>.extraHeader`), so a
+//!   token is only ever sent to the host it was issued for.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -37,7 +41,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use ticket_core::ports::SourceControl;
+use ticket_core::ports::{GitCredentials, GitHttpAuth, SourceControl};
 use ticket_core::{
     BranchName, CommitId, Error, RepoId, RepoSpec, Result, Signature, TicketId, Workspace,
 };
@@ -94,7 +98,6 @@ impl GitConfig {
 }
 
 /// [`SourceControl`] backed by the `git` command-line client.
-#[derive(Debug)]
 pub struct GitCli {
     binary: PathBuf,
     cache_dir: PathBuf,
@@ -104,6 +107,20 @@ pub struct GitCli {
     /// touch the shared bare clone, and git's own lock files would make
     /// concurrent operations fail rather than wait.
     locks: StdMutex<HashMap<RepoId, Arc<Mutex<()>>>>,
+    /// Supplies HTTP credentials for remotes, when configured.
+    credentials: Option<Arc<dyn GitCredentials>>,
+}
+
+impl std::fmt::Debug for GitCli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitCli")
+            .field("binary", &self.binary)
+            .field("cache_dir", &self.cache_dir)
+            .field("workspace_dir", &self.workspace_dir)
+            .field("timeout", &self.timeout)
+            .field("credentials", &self.credentials.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl GitCli {
@@ -120,7 +137,26 @@ impl GitCli {
             workspace_dir: absolute(&config.workspace_dir)?,
             timeout: Duration::from_secs(config.command_timeout_secs.max(1)),
             locks: StdMutex::new(HashMap::new()),
+            credentials: None,
         })
+    }
+
+    /// Uses `credentials` for clone, fetch and push.
+    #[must_use]
+    pub fn with_credentials(mut self, credentials: Arc<dyn GitCredentials>) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+
+    /// Environment that hands git the credentials for `repo`, if any.
+    async fn auth_env(&self, repo: &RepoId) -> Result<Vec<(String, String)>> {
+        let Some(provider) = &self.credentials else {
+            return Ok(Vec::new());
+        };
+        match provider.http_auth(repo).await? {
+            Some(auth) => auth_env(&auth),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Runs `git --version`. Used at start-up to fail fast when git is missing.
@@ -271,6 +307,8 @@ impl GitCli {
     /// Clones `repo` if needed, points it at the configured remote and fetches.
     async fn sync_mirror(&self, repo: &RepoSpec) -> Result<PathBuf> {
         let remote = resolve_remote(&repo.remote);
+        let auth = self.auth_env(&repo.id).await?;
+        let auth = borrow_env(&auth);
         for dir in [&self.cache_dir, &self.workspace_dir] {
             tokio::fs::create_dir_all(dir).await.map_err(|e| {
                 Error::Config(format!("creating git directory {}: {e}", dir.display()))
@@ -296,7 +334,7 @@ impl GitCli {
                     OsStr::new(&remote),
                     partial.as_os_str(),
                 ],
-                &[],
+                &auth,
                 "clone",
             )
             .await?;
@@ -326,7 +364,7 @@ impl GitCli {
         self.run(
             &mirror,
             ["fetch", "--quiet", "--prune", "--no-tags", "origin"],
-            &[],
+            &auth,
             "fetch",
         )
         .await?;
@@ -502,12 +540,13 @@ impl SourceControl for GitCli {
     }
 
     async fn push(&self, workspace: &Workspace) -> Result<()> {
+        let auth = self.auth_env(&workspace.repo).await?;
         let _guard = self.lock(&workspace.repo).await;
         let refspec = format!("refs/heads/{0}:refs/heads/{0}", workspace.branch);
         self.run(
             &workspace.path,
             ["push", "--quiet", "--no-verify", "--", "origin", &refspec],
-            &[],
+            &borrow_env(&auth),
             "push",
         )
         .await?;
@@ -568,6 +607,40 @@ fn resolve_remote(remote: &str) -> String {
     remote.to_owned()
 }
 
+/// `GIT_CONFIG_*` variables that set `http.<url_prefix>.extraHeader` for one
+/// command (git 2.31+). Rejects values git would misread.
+fn auth_env(auth: &GitHttpAuth) -> Result<Vec<(String, String)>> {
+    let prefix_ok = (auth.url_prefix.starts_with("https://")
+        || auth.url_prefix.starts_with("http://"))
+        && !auth
+            .url_prefix
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace());
+    if !prefix_ok {
+        return Err(Error::Config(format!(
+            "git credentials: `{}` is not an http(s) URL prefix",
+            auth.url_prefix
+        )));
+    }
+    if auth.header.chars().any(char::is_control) || !auth.header.contains(':') {
+        return Err(Error::Config(
+            "git credentials: header must be a single `Name: value` line".into(),
+        ));
+    }
+    Ok(vec![
+        ("GIT_CONFIG_COUNT".into(), "1".into()),
+        (
+            "GIT_CONFIG_KEY_0".into(),
+            format!("http.{}.extraHeader", auth.url_prefix),
+        ),
+        ("GIT_CONFIG_VALUE_0".into(), auth.header.clone()),
+    ])
+}
+
+fn borrow_env(env: &[(String, String)]) -> Vec<(&str, &str)> {
+    env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+}
+
 fn failure(what: &str, output: &Output) -> Error {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let mut stderr = stderr.trim().to_owned();
@@ -594,6 +667,41 @@ async fn remove_dir(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_become_scoped_config_variables() {
+        let auth = GitHttpAuth {
+            url_prefix: "https://github.com/".into(),
+            header: "Authorization: Basic abc".into(),
+        };
+        let env = auth_env(&auth).unwrap();
+        assert_eq!(
+            env,
+            vec![
+                ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+                (
+                    "GIT_CONFIG_KEY_0".to_owned(),
+                    "http.https://github.com/.extraHeader".to_owned()
+                ),
+                (
+                    "GIT_CONFIG_VALUE_0".to_owned(),
+                    "Authorization: Basic abc".to_owned()
+                ),
+            ]
+        );
+        for (url_prefix, header) in [
+            ("file:///srv/git/", "Authorization: x"),
+            ("https://github.com/ x", "Authorization: x"),
+            ("https://github.com/", "Authorization: x\nX-Other: y"),
+            ("https://github.com/", "no colon"),
+        ] {
+            let bad = GitHttpAuth {
+                url_prefix: url_prefix.into(),
+                header: header.into(),
+            };
+            assert!(auth_env(&bad).is_err(), "{url_prefix} / {header}");
+        }
+    }
 
     #[test]
     fn relative_local_remotes_become_absolute() {

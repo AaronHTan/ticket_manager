@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ticket_core::TicketId;
 use ticket_engine::{TriagePipeline, TriageQueue};
+use ticket_github::GitHubClient;
 use ticket_jira::JiraConfig;
 use tracing::warn;
 
@@ -16,6 +17,8 @@ pub struct AppState {
     pub queue: TriageQueue,
     /// Jira connectors by name, for webhook authentication and parsing.
     pub jira: Arc<BTreeMap<String, JiraConfig>>,
+    /// The GitHub App, for webhook authentication and fetching merged diffs.
+    pub github: Option<Arc<GitHubClient>>,
     /// Bearer token protecting the `/v1` API, if configured.
     pub api_token: Option<Arc<str>>,
     /// Whether new tickets are triaged (and fixed) automatically. Shared so

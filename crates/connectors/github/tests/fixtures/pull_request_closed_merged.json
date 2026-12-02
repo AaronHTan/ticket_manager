@@ -1,0 +1,33 @@
+{
+  "action": "closed",
+  "number": 17,
+  "pull_request": {
+    "url": "https://api.github.com/repos/acme/web-app/pulls/17",
+    "id": 2024111701,
+    "html_url": "https://github.com/acme/web-app/pull/17",
+    "number": 17,
+    "state": "closed",
+    "draft": false,
+    "title": "Fix OPS-12: Checkout total ignores discount",
+    "user": { "login": "ticket-handler[bot]", "id": 9001, "type": "Bot" },
+    "merged": true,
+    "merged_at": "2026-12-01T10:15:00Z",
+    "merge_commit_sha": "6dcb09b5b57875f334f61aebed695e2e4193db5e",
+    "merged_by": { "login": "octo-reviewer", "id": 583231, "type": "User" },
+    "head": {
+      "label": "acme:ticket/0193a4b2-7c1e-7d3f-9a50-2b6f1c0d8e11",
+      "ref": "ticket/0193a4b2-7c1e-7d3f-9a50-2b6f1c0d8e11",
+      "sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+      "repo": { "id": 1296269, "full_name": "acme/web-app" }
+    },
+    "base": {
+      "label": "acme:main",
+      "ref": "main",
+      "sha": "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c",
+      "repo": { "id": 1296269, "full_name": "acme/web-app" }
+    }
+  },
+  "repository": { "id": 1296269, "name": "web-app", "full_name": "acme/web-app", "private": true },
+  "sender": { "login": "octo-reviewer", "id": 583231, "type": "User" },
+  "installation": { "id": 31337 }
+}

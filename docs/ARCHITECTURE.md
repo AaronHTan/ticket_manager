@@ -41,6 +41,7 @@ flowchart LR
         TK[Tracker]
         NT[Notifier]
         SC[SourceControl]
+        GC[GitCredentials]
         CH[CodeHost]
         FX[Fixer]
     end
@@ -53,6 +54,7 @@ flowchart LR
     NT -.impl.- LN[LogNotifier]
     SC -.impl.- GC[GitCli]
     CH -.impl.- LC[LogCodeHost]
+    CH & GC -.impl.- GH[GitHubClient]
     FX -.impl.- NF[PatchFixer / NoopFixer]
     P --> FC
 ```
@@ -61,7 +63,7 @@ flowchart LR
   `RoutingDecision`, ...) and the **port traits**. It has no I/O and no
   framework dependencies.
 * **`ticket-engine`** holds the application logic, written only against those traits.
-* **Adapters** (`ticket-storage`, `ticket-retrieval`, `ticket-jira`, `ticket-git`)
+* **Adapters** (`ticket-storage`, `ticket-retrieval`, `ticket-jira`, `ticket-github`, `ticket-git`)
   implement the ports. Their heavy dependencies (sqlx, reqwest) stay out of
   the engine.
 * **`apps/server`** is the only place that names concrete adapters
@@ -217,6 +219,8 @@ neighbours by cosine similarity.
    is used when `[fixes]` is disabled.
 4. **Commit** everything (returns `None` if the tree is unchanged), then
    **push** the branch, then **open a change request** (`CodeHost`).
+   `GitHubClient` opens a pull request for repositories with
+   `github = "owner/name"` (see *GitHub* below). For all other repositories,
    `LogCodeHost` only logs.
 5. **Release**: the worktree and local branch are always removed, even
    if an earlier step failed. Pushed branches stay on the remote.
@@ -234,6 +238,44 @@ neighbours by cosine similarity.
   and is killed when it expires.
 * Startup fails if repositories are configured but `git --version` cannot
   run. With no repositories configured, git is never invoked.
+
+### GitHub
+
+With `[connectors.github]` configured, the service acts as a **GitHub App**
+(`crates/connectors/github`):
+
+* **Auth.** An RS256 JWT signed with the app's private key (`ring`) is
+  exchanged for an installation token per repository. The token is cached
+  until five minutes before it expires. The same token authenticates the
+  REST API and git over HTTPS.
+* **Git credentials.** `GitCli` takes an optional `GitCredentials` provider.
+  The token is passed as `http.<web_url>/<owner>/.extraHeader` through
+  `GIT_CONFIG_COUNT/KEY_0/VALUE_0` environment variables. It is never on
+  the command line (visible in `ps`) and never sent to another host. SSH
+  remotes and unmapped repositories keep using the host's git setup.
+* **Pull requests.** `CodeHost::open_change_request` creates a **draft** PR
+  (`draft = false` opens it ready for review) with
+  `maintainer_can_modify = false`.
+  If the repository does not support drafts, it retries without draft. If
+  a PR for the branch already exists, it returns that PR. The PR URL lands
+  in `FixResult::Proposed` and on the Jira ticket via `Dispatcher::report_fix`.
+* **Webhooks.** `POST /v1/webhooks/github` checks `X-Hub-Signature-256`
+  against `webhook_secret`. It acts only on pull requests whose head branch
+  is `ticket/<id>` in the same repository; forks are ignored. Events:
+
+  | GitHub event                                   | Effect                                                                 |
+  |------------------------------------------------|------------------------------------------------------------------------|
+  | `pull_request` closed, merged                  | Fetches the diff and calls `record_resolution`, so the ticket becomes `resolved` and the merged diff is stored as the precedent `patch` (not automatable). Then comments on and resolves the Jira issue |
+  | `pull_request` closed, not merged              | Jira comment; the ticket keeps its status                              |
+  | `pull_request_review` approved / changes requested | Jira comment with the review text                                  |
+  | `check_suite` failure / timed out              | Jira comment                                                           |
+
+  `TriagePipeline::record_change_request_update` acts only when the PR is
+  the one recorded in the ticket's latest `FixResult::Proposed`, matched by
+  repository and PR number. PRs opened by hand, superseded PRs and
+  redelivered merges are answered `200` and ignored. Handled events get `202`.
+* **Start-up** fails on an unreadable or invalid key, a malformed
+  `owner/name`, or two repositories mapped to the same GitHub repository.
 
 ### Preliminary resolutions for escalations
 
@@ -291,7 +333,10 @@ history import (`resolution.patch`) or `POST /v1/tickets/{id}/resolution`
 ## Security baseline
 
 * Optional bearer token on `/v1` (compared in constant time).
-* Jira webhooks are verified with HMAC-SHA256 (`X-Hub-Signature`) over the raw body.
+* Jira webhooks are verified with HMAC-SHA256 (`X-Hub-Signature`) over the raw body;
+  GitHub webhooks likewise with `X-Hub-Signature-256`, which is mandatory.
+* GitHub installation tokens are short-lived and handed to git through the
+  environment, scoped to the GitHub host and repository owner.
 * 1 MiB request body limit, and input length validation on tickets.
 * Secrets are redacted from `Debug` output and can be supplied via environment variables.
 * 5xx responses never leak internal error text. It is logged instead.
@@ -307,6 +352,7 @@ history import (`resolution.patch`) or `POST /v1/tickets/{id}/resolution`
 | Engine              | End-to-end pipeline with real adapters; only the tracker is recorded  |
 | HTTP                | Real server on an ephemeral port, driven through the client SDK       |
 | Jira                | Real webhook payloads, real HMAC signatures, ADF round-trips          |
+| GitHub              | Real payload shapes; a local HTTP server answering like the GitHub API; JWTs signed with real RSA keys from `openssl` and verified server-side |
 
 ## Roadmap
 
@@ -330,8 +376,8 @@ history import (`resolution.patch`) or `POST /v1/tickets/{id}/resolution`
    * a sandboxed test run in the workspace before commit (a container, with
      no network and no secrets);
    * a per-repository opt-in on top of the global `[fixes]` policy;
-   * a GitHub/GitLab `CodeHost` that opens real pull requests, with the PR
-     URL posted back through `Tracker::comment`;
+   * a GitLab `CodeHost` (GitHub is in place);
+   * acting on review feedback: re-running the fixer on "changes requested";
    * a retry policy for branches that were already pushed (currently a second
      push of `ticket/<id>` from a new base is rejected as non-fast-forward);
 
